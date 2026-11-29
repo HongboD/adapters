@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import shutil
+from importlib.resources import files
 from pathlib import Path
 import pyarrow.parquet as pq
 
@@ -42,19 +43,55 @@ def write_json(path, data):
     write_text(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
+def validate_selectors(split, task_ids, limit):
+    if split not in ("bench", "parity"):
+        raise ValueError("--split must be bench or parity")
+    if split == "parity" and (task_ids is not None or limit is not None):
+        raise ValueError("--split parity cannot be combined with --task-ids or --limit; it selects the fixed 15 tasks")
+    if limit is not None and limit < 1:
+        raise ValueError("--limit must be positive")
+
+
+def load_parity_ids():
+    """Read the sole subset definition from the installed package."""
+    groups = json.loads(files("wtm_bench").joinpath("parity-subset.json").read_text(encoding="utf8"))
+    if (not isinstance(groups, dict) or len(groups) != 5
+            or any(not isinstance(ids, list) or len(ids) != 3 for ids in groups.values())):
+        raise ValueError("Parity subset must contain five categories with three tasks each")
+    ids = [task_id for group in groups.values() for task_id in group]
+    if any(not isinstance(task_id, str) for task_id in ids) or len(set(ids)) != 15:
+        raise ValueError("Parity subset must contain 15 distinct upstream task IDs")
+    return ids
+
+
+def select_tasks(rows, expected, split="bench", task_ids=None, limit=None):
+    validate_selectors(split, task_ids, limit)
+    rows = sorted(rows, key=lambda r: int(r["extra_info"]["task"].rsplit(".", 1)[1]))
+    requested_ids = load_parity_ids() if split == "parity" else task_ids
+    if requested_ids:
+        requested = set(requested_ids)
+        unknown = requested - expected
+        if unknown:
+            raise ValueError(f"Unknown task IDs: {sorted(unknown)}")
+        rows = [r for r in rows if r["extra_info"]["task"] in requested]
+    if limit is not None:
+        rows = rows[:limit]
+    return rows
+
+
 class WTMBenchAdapter:
     def __init__(self, output_dir, upstream_dir, bench_parquet, limit=None,
-                 task_ids=None, overwrite=False):
+                 task_ids=None, overwrite=False, split="bench"):
         self.output_dir = Path(output_dir).resolve()
         self.upstream_dir = Path(upstream_dir).resolve()
         self.bench_parquet = Path(bench_parquet).resolve()
         self.limit = limit
         self.task_ids = task_ids
         self.overwrite = overwrite
+        self.split = split
 
     def run(self):
-        if self.limit is not None and self.limit < 1:
-            raise ValueError("--limit must be positive")
+        validate_selectors(self.split, self.task_ids, self.limit)
         pins = json.loads((PACKAGE / "source-lock.json").read_text(encoding="utf8"))
         if sha256(self.bench_parquet) != pins["bench_parquet_sha256"]:
             raise ValueError("Bench parquet does not match the pinned dataset revision")
@@ -68,15 +105,7 @@ class WTMBenchAdapter:
             raise ValueError("Expected the exact 150-task public bench ID set")
         if any(r["extra_info"]["level"] != 5 for r in rows):
             raise ValueError("Only the Level 5 bench split is supported")
-        rows.sort(key=lambda r: int(r["extra_info"]["task"].rsplit(".", 1)[1]))
-        if self.task_ids:
-            requested = set(self.task_ids)
-            unknown = requested - expected
-            if unknown:
-                raise ValueError(f"Unknown task IDs: {sorted(unknown)}")
-            rows = [r for r in rows if r["extra_info"]["task"] in requested]
-        if self.limit:
-            rows = rows[:self.limit]
+        rows = select_tasks(rows, expected, self.split, self.task_ids, self.limit)
         # Only replace tasks previously generated here; never delete arbitrary output paths.
         if self.output_dir.exists() and any(self.output_dir.iterdir()):
             marker = self.output_dir / "generation-manifest.json"
@@ -95,9 +124,11 @@ class WTMBenchAdapter:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         manifest = {
             "upstream_commit": UPSTREAM_COMMIT, "dataset_revision": DATASET_REVISION,
-            "harbor_version": HARBOR_VERSION, "split": "bench", "level": 5,
+            "harbor_version": HARBOR_VERSION, "split": self.split, "level": 5,
             "expected_full_count": 150, "tasks": [],
         }
+        if self.split == "parity":
+            manifest["source_split"] = "bench"
         for row in rows:
             manifest["tasks"].append(self.generate_task(row, pins))
         write_json(self.output_dir / "generation-manifest.json", manifest)

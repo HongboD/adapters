@@ -59,6 +59,25 @@ failures of this gate; they are not removed or treated as passing.
 names are `microsoft/wtm-bench-<number>` and map directly to
 `Backward_EnronFuse.<number>`. Preserve the generated manifest with the run.
 
+## Generate the proposed parity sample
+
+The installed CLI reads the single packaged
+[parity-subset.json](../src/wtm_bench/parity-subset.json), including when run from
+outside this checkout. With the pinned inputs, choose a clean directory:
+
+```bash
+wtm-bench --split parity --upstream-dir /path/to/pinned/WTM-Bench \
+  --bench-parquet /path/to/pinned/enronfuse_bench.parquet \
+  --output-dir /tmp/wtm-parity
+```
+
+This generates exactly the 15 proposed IDs. `--split parity` rejects `--task-ids`
+and `--limit`. Omitting `--split`, or using `--split bench`, retains the 150-task
+default and the existing custom-ID/limit behavior. The [plan](parity-plan.md)
+describes selection and the separate per-metric run-range matching rule. Generation
+does not run a model. See [installed-wheel validation](parity-cli-validation.md)
+for the actual commands and results from this update.
+
 ## Native grading and Harbor controls
 
 ```bash
